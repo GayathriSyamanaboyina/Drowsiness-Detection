@@ -1,0 +1,13 @@
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Runtime Logs
+*.log
+drowsiness_session.log
+
+# OS generated files
+.DS_Store
+Thumbs.db
