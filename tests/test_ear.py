@@ -4,7 +4,13 @@ Unit Tests for Eye Aspect Ratio (EAR) and Mouth Aspect Ratio (MAR) Calculation.
 
 import numpy as np
 import pytest
-from ear import calculate_ear, calculate_combined_ear, calculate_mar, euclidean_distance
+from ear import (
+    calculate_ear,
+    calculate_combined_ear,
+    calculate_mar,
+    euclidean_distance,
+    evaluate_drowsiness_score,
+)
 
 
 def test_euclidean_distance():
@@ -89,17 +95,71 @@ def test_calculate_combined_ear():
 
 
 def test_calculate_mar():
-    """Tests Mouth Aspect Ratio calculation for open/yawning mouth."""
-    # Synthetic mouth: width = 100, height = 60
-    mouth_open = np.array([
-        [0.0, 0.0],    # p1 (left corner)
-        [100.0, 0.0],  # p2 (right corner)
-        [30.0, 30.0],  # p3 (top-1)
-        [50.0, 35.0],  # p4 (top-mid)
-        [30.0, -30.0], # p5 (bottom-1)
-        [50.0, -35.0], # p6 (bottom-mid)
-        [70.0, 30.0],  # p7 (top-2)
-        [70.0, -30.0], # p8 (bottom-2)
+    """Tests Mouth Aspect Ratio calculation for open/yawning mouth and closed mouth."""
+    # Synthetic wide-open yawning mouth: width = 100, height = 70
+    mouth_yawn = np.array([
+        [0.0, 0.0],    # p0 (left corner)
+        [100.0, 0.0],  # p1 (right corner)
+        [50.0, 35.0],  # p2 (top center)
+        [50.0, -35.0], # p3 (bottom center)
+        [25.0, 30.0],  # p4 (top left)
+        [25.0, -30.0], # p5 (bottom left)
+        [75.0, 30.0],  # p6 (top right)
+        [75.0, -30.0], # p7 (bottom right)
     ])
-    mar_val = calculate_mar(mouth_open)
-    assert mar_val > 0.60
+    mar_yawn = calculate_mar(mouth_yawn)
+    assert mar_yawn > 0.60
+
+    # Synthetic closed mouth: width = 100, height = 4
+    mouth_closed = np.array([
+        [0.0, 0.0],    # p0 (left corner)
+        [100.0, 0.0],  # p1 (right corner)
+        [50.0, 2.0],   # p2 (top center)
+        [50.0, -2.0],  # p3 (bottom center)
+        [25.0, 2.0],   # p4 (top left)
+        [25.0, -2.0],  # p5 (bottom left)
+        [75.0, 2.0],   # p6 (top right)
+        [75.0, -2.0],  # p7 (bottom right)
+    ])
+    mar_closed = calculate_mar(mouth_closed)
+    assert mar_closed < 0.20
+
+
+def test_evaluate_drowsiness_score_all_normal():
+    """Tests scoring when driver is completely alert."""
+    score, breakdown = evaluate_drowsiness_score(
+        ear=0.32, mar=0.18, head_tilt=2.6
+    )
+    assert score == 0
+    assert breakdown["eyes_closed"] is False
+    assert breakdown["yawning"] is False
+    assert breakdown["head_tilted"] is False
+
+
+def test_evaluate_drowsiness_score_single_trigger():
+    """Tests scoring when one risk factor is present."""
+    # Yawning only
+    score_yawn, breakdown_yawn = evaluate_drowsiness_score(
+        ear=0.31, mar=0.72, head_tilt=2.8
+    )
+    assert score_yawn == 1
+    assert breakdown_yawn["yawning"] is True
+    assert breakdown_yawn["eyes_closed"] is False
+
+    # Head tilt only
+    score_tilt, breakdown_tilt = evaluate_drowsiness_score(
+        ear=0.29, mar=0.19, head_tilt=18.4
+    )
+    assert score_tilt == 1
+    assert breakdown_tilt["head_tilted"] is True
+
+
+def test_evaluate_drowsiness_score_multiple_triggers():
+    """Tests scoring when multiple risk factors are active simultaneously."""
+    score, breakdown = evaluate_drowsiness_score(
+        ear=0.08, mar=0.72, head_tilt=18.4
+    )
+    assert score == 3
+    assert breakdown["eyes_closed"] is True
+    assert breakdown["yawning"] is True
+    assert breakdown["head_tilted"] is True

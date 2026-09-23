@@ -2,23 +2,34 @@
 
 ## Real-Time Driver Drowsiness Detection System
 
-This document outlines the architecture, data-flow pipeline, state machine, and module responsibilities for the real-time driver drowsiness detection system.
+This document outlines the architecture, data-flow pipeline, state machine, and module responsibilities for the multi-modal real-time driver drowsiness detection system.
 
 ---
 
-## 1. High-Level Data Flow
+## 1. High-Level Working Principle & Data Flow
+
+The system operates on an automated multi-stage pipeline:
 
 ```mermaid
 flowchart TD
-    A[Webcam Video Stream] -->|Raw BGR Frames| B[camera.py: Camera Capture]
-    B -->|Mirror & Frame Sync| C[detector.py: MediaPipe FaceLandmarker]
-    C -->|468+ 3D Normalized Landmarks| D[landmarks.py: Eye Subset Extraction]
-    D -->|6-Point Pixel Coordinates| E[ear.py: Eye Aspect Ratio Computation]
-    E -->|Average EAR Metric| F[app.py: Drowsiness State Machine]
-    F -->|If Closed >= 2.0s| G[alarm.py: Audio Alert Dispatcher]
-    F -->|Telemetry & Visual Cues| H[OpenCV Real-Time HUD Overlay]
-    G -->|Non-blocking Playback| I[Pygame Mixer / Fallback Beep]
-    H -->|Annotated Frame| J[Desktop Display Window]
+    A[Video / Webcam Input] -->|Raw BGR Frames| B[MediaPipe Face Landmarks]
+    B -->|468+ 3D Normalized Landmarks| C[Feature Extraction: EAR, MAR, Head Pose]
+    C -->|Extracted Metrics| D[Temporal Analysis & Drowsiness Scoring]
+    D -->|If Risk Thresholds Exceeded| E[Alert: Audio + Visual]
+```
+
+### End-to-End Component Flow:
+```mermaid
+flowchart TD
+    A[camera.py: Video Capture] -->|Mirrored BGR Frame| B[detector.py: MediaPipe FaceLandmarker]
+    B -->|468+ 3D Landmarks| C1[landmarks.py: Subset Extraction]
+    C1 -->|Eye Landmarks| D1[ear.py: Eye Aspect Ratio]
+    C1 -->|Mouth Landmarks| D2[ear.py: Mouth Aspect Ratio]
+    C1 -->|3D Facial Keypoints| D3[head_pose.py: 3D Head Pose & Tilt]
+    D1 & D2 & D3 --> E[app.py: Temporal State Machine & Scoring]
+    E -->|When Risk / Drowsy| F[alarm.py: Audio Alert Dispatcher]
+    E -->|Telemetry & Visual Overlays| G[ui_dashboard.py: Unified Dashboard Renderer]
+    G -->|Composite Monitor Frame| H[OpenCV Display Window]
 ```
 
 ---
@@ -27,46 +38,44 @@ flowchart TD
 
 | Module | File | Primary Responsibility |
 |---|---|---|
-| **Configuration** | `config.py` | Centralizes default thresholds (`EAR_THRESHOLD = 0.21`, `CONSECUTIVE_TIME_WINDOW = 2.0s`), camera dimensions, audio paths, and HUD UI styling tokens. |
+| **Configuration** | `config.py` | Centralizes default thresholds (`EAR_THRESHOLD = 0.21`, `MAR_THRESHOLD = 0.65`, `HEAD_TILT_THRESHOLD = 15.0°`), timing parameters, dashboard dimensions, audio paths, and color tokens. |
 | **Camera Capture** | `camera.py` | Manages OpenCV `VideoCapture` streams, handles hardware connection errors gracefully with custom `CameraError`, and supports context managers. |
 | **Landmark Detection** | `detector.py` | Interfaces with MediaPipe's high-performance `FaceLandmarker` task, automatically provisioned and accelerated via CPU XNNPACK delegates. |
-| **Landmark Extraction** | `landmarks.py` | Maps canonical 6-point landmark indices for left/right eyes (`LEFT_EYE_INDICES`, `RIGHT_EYE_INDICES`) and converts normalized coordinates into pixel coordinates. |
-| **EAR Math** | `ear.py` | Implements the Soukupová & Čech (2016) Eye Aspect Ratio formula with zero-division safeguards, combined multi-eye averaging, and Mouth Aspect Ratio (MAR) support. |
+| **Landmark Extraction** | `landmarks.py` | Maps canonical landmark indices for eyes, mouth, eyebrows, nose, lips, jawline, and calculates face bounding boxes. |
+| **EAR & MAR Math** | `ear.py` | Implements Euclidean Eye Aspect Ratio and Mouth Aspect Ratio formulas with zero-division safeguards, plus composite Drowsiness Scoring (0/3 to 3/3). |
+| **Head Pose & Tilt** | `head_pose.py` | Computes 3D head orientation (Pitch, Yaw, Roll) and overall tilt angle using `cv2.solvePnP` with canonical 3D facial models. |
+| **Dashboard Renderer** | `ui_dashboard.py` | Composites the 1024x682 monitoring dashboard: header bar, live camera feed with face bounding box & mesh, status panel with score & icons, Working Principle sidebar, and 5-state reference cards. |
 | **Alarm System** | `alarm.py` | Non-blocking audio alerting via `pygame.mixer` with automatic waveform synthesizer fallback and cooldown protection (`ALARM_COOLDOWN_SECONDS = 3.0s`). |
-| **Application & HUD** | `app.py` | Orchestrates the video loop, state machine transitions (`ALERT`, `EYES_CLOSED`, `DROWSY`, `NO_FACE`), glowing eye contours, HUD telemetry, and session logging. |
+| **Application State** | `app.py` | Orchestrates the video loop, multi-modal state machine, temporal duration counters, alarm triggers, and session logging. |
 
 ---
 
-## 3. Drowsiness State Machine
+## 3. Drowsiness State Machine & Scoring
 
-```mermaid
-stateDiagram-v2
-    [*] --> NO_FACE
-    NO_FACE --> ALERT : Face detected
-    ALERT --> NO_FACE : Face lost
-    ALERT --> EYES_CLOSED : EAR < 0.21 (Start timer)
-    EYES_CLOSED --> ALERT : EAR >= 0.21 (Reset timer)
-    EYES_CLOSED --> NO_FACE : Face lost (Reset timer)
-    EYES_CLOSED --> DROWSY : Closed time >= 2.0s (Trigger Alarm)
-    DROWSY --> ALERT : EAR >= 0.21 (Reset timer & silence)
-    DROWSY --> NO_FACE : Face lost (Reset timer)
-```
+### Multi-Factor Scoring (0/3 to 3/3):
+1. **Eyes Closed**: EAR $< 0.21$ (+1 point)
+2. **Yawning**: MAR $> 0.65$ (+1 point)
+3. **Head Nodding / Tilt**: Head Tilt $\ge 15.0^\circ$ (+1 point)
 
-### State Definitions:
-- **`ALERT`**: Driver's eyes are open ($EAR \ge 0.21$). Normal operational state.
-- **`EYES_CLOSED`**: Driver's eyes are closed ($EAR < 0.21$), but continuous duration is $< 2.0\text{s}$ (e.g. natural blinking).
-- **`DROWSY`**: Eyes have remained closed continuously for $\ge 2.0\text{s}$. Audible alarm triggers and full-screen flashing alert activates.
-- **`NO_FACE`**: No face detected in frame. Timer is reset immediately to prevent false alarms if driver briefly looks away.
+### Alarm Triggers:
+The system transitions to `DROWSY` and sounds the alarm when any of the following conditions occur:
+- Sustained Eye Closure: Duration $\ge 2.0\text{s}$
+- Sustained Yawn: Duration $\ge 1.5\text{s}$
+- Sustained Head Nod/Tilt: Duration $\ge 1.5\text{s}$
+- Combined High Risk: Drowsiness Score $\ge 2/3$
 
 ---
 
-## 4. Eye Aspect Ratio (EAR) Mathematical Formulation
+## 4. Mathematical Formulations
 
-For 6 canonical eye landmark points:
-- $p_1, p_4$: Horizontal eye corners
-- $p_2, p_6$: Vertical top-bottom pair 1
-- $p_3, p_5$: Vertical top-bottom pair 2
-
+### Eye Aspect Ratio (EAR)
 $$\text{EAR} = \frac{\|p_2 - p_6\|_2 + \|p_3 - p_5\|_2}{2.0 \cdot \|p_1 - p_4\|_2}$$
 
-When the eye is open, EAR is typically between **0.28 and 0.38**. When the eye is closed, EAR drops below **0.18**. A default threshold of **0.21** provides reliable separation with minimal false triggers.
+### Mouth Aspect Ratio (MAR)
+$$\text{MAR} = \frac{\|p_3 - p_5\|_2 + \|p_4 - p_6\|_2 + \|p_7 - p_8\|_2}{3.0 \cdot \|p_1 - p_2\|_2}$$
+
+### 3D Head Pose & Tilt
+Using canonical 3D anthropometric face model coordinates and camera perspective projection:
+$$\begin{bmatrix} u \\ v \\ 1 \end{bmatrix} = \mathbf{K} \cdot [\mathbf{R} \mid \mathbf{t}] \begin{bmatrix} X \\ Y \\ Z \\ 1 \end{bmatrix}$$
+From rotation matrix $\mathbf{R}$, Euler angles $(\theta_{\text{pitch}}, \theta_{\text{yaw}}, \theta_{\text{roll}})$ are extracted, yielding total tilt:
+$$\text{Tilt} = \sqrt{\theta_{\text{pitch}}^2 + \theta_{\text{roll}}^2}$$

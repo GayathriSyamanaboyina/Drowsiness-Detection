@@ -1,15 +1,17 @@
 """
 Driver Drowsiness Detection System - Main Application.
 
-Monitors driver eye aspect ratio (EAR) via webcam, detects sustained eye closure,
-issues non-blocking audible and visual alerts, and displays a real-time HUD.
+Monitors driver alertness in real time using MediaPipe Face Landmarker and OpenCV.
+Tracks Eye Aspect Ratio (EAR), Mouth Aspect Ratio (MAR), and 3D Head Tilt / Pose,
+evaluates a multi-factor drowsiness score (0/3 to 3/3), triggers non-blocking audio/visual
+alarms, and displays a unified dashboard interface.
 """
 
 import argparse
 import datetime
 import sys
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
@@ -17,27 +19,37 @@ from alarm import AlarmSystem
 from camera import Camera, CameraError
 from config import AppConfig, DEFAULT_CONFIG
 from detector import FaceLandmarkDetector
-from ear import calculate_combined_ear
+from ear import calculate_combined_ear, calculate_mar, evaluate_drowsiness_score
+from head_pose import HeadPoseEstimator
 from landmarks import (
     LEFT_EYE_FULL_CONTOUR,
     RIGHT_EYE_FULL_CONTOUR,
     extract_eye_landmarks,
-    extract_landmarks_points,
+    extract_mouth_landmarks,
 )
+from ui_dashboard import DashboardRenderer
 
 
 class DrowsinessDetectorApp:
     """
-    Main application state machine and visualization pipeline.
+    Main application state machine, multi-modal metric processor,
+    and dashboard visualization pipeline.
     """
 
-    def __init__(self, config: AppConfig, show_mesh: bool = False):
+    def __init__(self, config: AppConfig, show_mesh: bool = True):
         self.config = config
         self.show_mesh = show_mesh
 
-        # State tracking variables
+        # State and temporal tracking variables
         self.closed_start_time: Optional[float] = None
-        self.current_state: str = "ALERT"  # States: ALERT, EYES_CLOSED, DROWSY, NO_FACE
+        self.yawn_start_time: Optional[float] = None
+        self.tilt_start_time: Optional[float] = None
+
+        self.closure_duration: float = 0.0
+        self.yawn_duration: float = 0.0
+        self.tilt_duration: float = 0.0
+
+        self.current_state: str = "ALERT"  # States: ALERT, EYES_CLOSED, YAWNING, HEAD_TILT, DROWSY, NO_FACE
         self.drowsy_events_count: int = 0
         self.total_frames_processed: int = 0
         self.session_start_time: float = time.time()
@@ -52,6 +64,10 @@ class DrowsinessDetectorApp:
             min_face_detection_confidence=self.config.MIN_FACE_DETECTION_CONFIDENCE,
             min_face_presence_confidence=self.config.MIN_FACE_PRESENCE_CONFIDENCE,
         )
+        self.head_pose_estimator = HeadPoseEstimator(
+            tilt_threshold_degrees=self.config.HEAD_TILT_THRESHOLD
+        )
+        self.dashboard_renderer = DashboardRenderer(config=self.config)
         self.alarm = AlarmSystem(
             sound_path=str(self.config.SOUND_DIR / self.config.SOUND_FILE),
             cooldown_seconds=self.config.ALARM_COOLDOWN_SECONDS,
@@ -66,13 +82,20 @@ class DrowsinessDetectorApp:
         with open(self.config.LOG_FILE, "a", encoding="utf-8") as f:
             f.write(f"\n{'='*60}\n")
             f.write(f"--- Drowsiness Detection Session Started at {timestamp} ---\n")
-            f.write(f"EAR Threshold: {self.config.EAR_THRESHOLD:.2f} | Time Window: {self.config.CONSECUTIVE_TIME_WINDOW:.2f}s\n")
+            f.write(
+                f"EAR Thresh: {self.config.EAR_THRESHOLD:.2f} ({self.config.CONSECUTIVE_TIME_WINDOW:.1f}s) | "
+                f"MAR Thresh: {self.config.MAR_THRESHOLD:.2f} ({self.config.YAWN_CONSECUTIVE_TIME_WINDOW:.1f}s) | "
+                f"Tilt Thresh: {self.config.HEAD_TILT_THRESHOLD:.1f} deg ({self.config.HEAD_TILT_CONSECUTIVE_TIME_WINDOW:.1f}s)\n"
+            )
             f.write(f"{'='*60}\n")
 
-    def log_event(self, ear: float, duration: float) -> None:
+    def log_event(self, reason: str, ear: float, mar: float, tilt: float, score: int) -> None:
         """Logs a detected drowsy event to the session log file."""
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        log_line = f"[{timestamp}] ALERT: Drowsiness Detected! EAR: {ear:.3f}, Closed Duration: {duration:.2f}s\n"
+        log_line = (
+            f"[{timestamp}] ALERT: Drowsiness Detected! Trigger: {reason} | "
+            f"EAR: {ear:.3f}, MAR: {mar:.3f}, Head Tilt: {tilt:.1f} deg, Score: {score}/3\n"
+        )
         with open(self.config.LOG_FILE, "a", encoding="utf-8") as f:
             f.write(log_line)
 
@@ -105,8 +128,9 @@ class DrowsinessDetectorApp:
 
     def process_frame(self, frame: np.ndarray) -> np.ndarray:
         """
-        Executes face landmark extraction, EAR calculation, state machine transition,
-        and HUD rendering on the input frame.
+        Executes multi-modal feature extraction (EAR, MAR, Head Pose),
+        drowsiness scoring, temporal state machine transition, and
+        full dashboard compositing.
         """
         self.total_frames_processed += 1
         self.update_fps()
@@ -117,170 +141,122 @@ class DrowsinessDetectorApp:
         landmarks = self.detector.detect(frame)
 
         avg_ear = 0.0
-        closure_duration = 0.0
+        mar = 0.0
+        head_pose = {"pitch": 0.0, "yaw": 0.0, "roll": 0.0, "tilt": 0.0, "is_tilted": False}
+        score = 0
+        breakdown = {"eyes_closed": False, "yawning": False, "head_tilted": False}
 
         if landmarks is None:
-            # No face detected
             self.current_state = "NO_FACE"
             self.closed_start_time = None
+            self.yawn_start_time = None
+            self.tilt_start_time = None
+            self.closure_duration = 0.0
+            self.yawn_duration = 0.0
+            self.tilt_duration = 0.0
         else:
             # 2. Extract Eye Landmarks and calculate EAR
             left_eye_pts, right_eye_pts = extract_eye_landmarks(landmarks, width, height)
             _, _, avg_ear = calculate_combined_ear(left_eye_pts, right_eye_pts)
 
-            # 3. Draw eye contours
-            self._draw_eye_contours(frame, landmarks, width, height)
+            # 3. Extract Mouth Landmarks and calculate MAR
+            mouth_pts = extract_mouth_landmarks(landmarks, width, height)
+            mar = calculate_mar(mouth_pts)
 
-            # 4. State Machine Evaluation
-            if avg_ear < self.config.EAR_THRESHOLD:
+            # 4. Compute 3D Head Pose and Head Tilt Angle
+            head_pose = self.head_pose_estimator.estimate_pose(landmarks, width, height)
+
+            # 5. Compute Composite Drowsiness Risk Score (0/3 to 3/3)
+            score, breakdown = evaluate_drowsiness_score(
+                ear=avg_ear,
+                mar=mar,
+                head_tilt=head_pose.get("tilt", 0.0),
+                ear_threshold=self.config.EAR_THRESHOLD,
+                mar_threshold=self.config.MAR_THRESHOLD,
+                head_tilt_threshold=self.config.HEAD_TILT_THRESHOLD,
+            )
+
+            # 6. Temporal Duration Tracking
+            # Eye closure duration
+            if breakdown["eyes_closed"]:
                 if self.closed_start_time is None:
                     self.closed_start_time = current_time
+                self.closure_duration = current_time - self.closed_start_time
+            else:
+                self.closed_start_time = None
+                self.closure_duration = 0.0
 
-                closure_duration = current_time - self.closed_start_time
+            # Yawn duration
+            if breakdown["yawning"]:
+                if self.yawn_start_time is None:
+                    self.yawn_start_time = current_time
+                self.yawn_duration = current_time - self.yawn_start_time
+            else:
+                self.yawn_start_time = None
+                self.yawn_duration = 0.0
 
-                if closure_duration >= self.config.CONSECUTIVE_TIME_WINDOW:
-                    self.current_state = "DROWSY"
-                    # Trigger alarm (non-blocking, cooldown managed)
-                    triggered = self.alarm.trigger()
-                    if triggered:
-                        self.drowsy_events_count += 1
-                        self.log_event(avg_ear, closure_duration)
-                else:
-                    self.current_state = "EYES_CLOSED"
+            # Head tilt duration
+            if breakdown["head_tilted"]:
+                if self.tilt_start_time is None:
+                    self.tilt_start_time = current_time
+                self.tilt_duration = current_time - self.tilt_start_time
+            else:
+                self.tilt_start_time = None
+                self.tilt_duration = 0.0
+
+            # 7. Multi-Modal State Machine Evaluation
+            is_drowsy_trigger = (
+                self.closure_duration >= self.config.CONSECUTIVE_TIME_WINDOW
+                or self.yawn_duration >= self.config.YAWN_CONSECUTIVE_TIME_WINDOW
+                or self.tilt_duration >= self.config.HEAD_TILT_CONSECUTIVE_TIME_WINDOW
+                or score >= 2
+            )
+
+            if is_drowsy_trigger:
+                self.current_state = "DROWSY"
+                reason_parts = []
+                if self.closure_duration >= self.config.CONSECUTIVE_TIME_WINDOW:
+                    reason_parts.append(f"Eye Closure ({self.closure_duration:.1f}s)")
+                if self.yawn_duration >= self.config.YAWN_CONSECUTIVE_TIME_WINDOW:
+                    reason_parts.append(f"Yawn ({self.yawn_duration:.1f}s)")
+                if self.tilt_duration >= self.config.HEAD_TILT_CONSECUTIVE_TIME_WINDOW:
+                    reason_parts.append(f"Head Tilt ({self.tilt_duration:.1f}s)")
+                if score >= 2:
+                    reason_parts.append(f"High Risk Score ({score}/3)")
+                reason_str = ", ".join(reason_parts) if reason_parts else "Drowsy Trigger"
+
+                triggered = self.alarm.trigger()
+                if triggered:
+                    self.drowsy_events_count += 1
+                    self.log_event(reason_str, avg_ear, mar, head_pose.get("tilt", 0.0), score)
+
+            elif breakdown["eyes_closed"]:
+                self.current_state = "EYES_CLOSED"
+            elif breakdown["yawning"]:
+                self.current_state = "YAWNING"
+            elif breakdown["head_tilted"]:
+                self.current_state = "HEAD_TILT"
             else:
                 self.current_state = "ALERT"
-                self.closed_start_time = None
 
-        # 5. Render HUD and visual cues
-        annotated_frame = self._render_hud(
-            frame, avg_ear, closure_duration, width, height
+        # 8. Render Complete High-Resolution Monitoring Dashboard
+        dashboard = self.dashboard_renderer.render(
+            frame=frame,
+            landmarks=landmarks,
+            ear=avg_ear,
+            mar=mar,
+            head_pose=head_pose,
+            fps=self.fps,
+            score=score,
+            breakdown=breakdown,
+            current_state=self.current_state,
+            closure_duration=self.closure_duration,
+            yawn_duration=self.yawn_duration,
+            tilt_duration=self.tilt_duration,
+            show_mesh=self.show_mesh,
         )
 
-        return annotated_frame
-
-    def _draw_eye_contours(self, frame: np.ndarray, landmarks: Any, width: int, height: int) -> None:
-        """Draws glowing contours around both eyes."""
-        left_contour = extract_landmarks_points(landmarks, LEFT_EYE_FULL_CONTOUR, width, height).astype(np.int32)
-        right_contour = extract_landmarks_points(landmarks, RIGHT_EYE_FULL_CONTOUR, width, height).astype(np.int32)
-
-        contour_color = self.config.COLOR_ALERT if self.current_state == "DROWSY" else self.config.COLOR_EYE_CONTOUR
-        cv2.polylines(frame, [left_contour], isClosed=True, color=contour_color, thickness=1, lineType=cv2.LINE_AA)
-        cv2.polylines(frame, [right_contour], isClosed=True, color=contour_color, thickness=1, lineType=cv2.LINE_AA)
-
-        # Draw full face mesh points if enabled
-        if self.show_mesh and landmarks:
-            for idx in range(0, len(landmarks), 4):  # Subsample for smooth rendering
-                lm = landmarks[idx]
-                px = int(lm.x * width)
-                py = int(lm.y * height)
-                cv2.circle(frame, (px, py), 1, (120, 120, 120), -1)
-
-    def _render_hud(
-        self,
-        frame: np.ndarray,
-        ear: float,
-        closure_duration: float,
-        width: int,
-        height: int,
-    ) -> np.ndarray:
-        """Renders the top and bottom telemetry overlay and alert banners."""
-        overlay = frame.copy()
-
-        # Top HUD Bar (Semi-transparent Dark Slate)
-        cv2.rectangle(overlay, (0, 0), (width, self.config.HUD_TOP_HEIGHT), self.config.COLOR_BG, -1)
-        # Bottom HUD Bar
-        cv2.rectangle(overlay, (0, height - self.config.HUD_BOTTOM_HEIGHT), (width, height), self.config.COLOR_BG, -1)
-
-        # Blend HUD rectangles for sleek glassmorphism effect
-        alpha = 0.72
-        frame = cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0)
-
-        # Status badge color determination
-        if self.current_state == "DROWSY":
-            status_color = self.config.COLOR_ALERT
-            status_text = "DROWSY (CRITICAL)"
-        elif self.current_state == "EYES_CLOSED":
-            status_color = self.config.COLOR_WARNING
-            status_text = "EYES CLOSED (BLINKING)"
-        elif self.current_state == "NO_FACE":
-            status_color = self.config.COLOR_WARNING
-            status_text = "NO FACE DETECTED"
-        else:
-            status_color = self.config.COLOR_SAFE
-            status_text = "DRIVER ALERT"
-
-        # Top Bar Texts
-        # Title
-        cv2.putText(
-            frame, "AI DRIVER MONITOR", (15, 25),
-            cv2.FONT_HERSHEY_DUPLEX, 0.65, self.config.COLOR_TEXT, 1, cv2.LINE_AA
-        )
-
-        # Driver Status Indicator
-        cv2.putText(
-            frame, f"STATUS: {status_text}", (15, 55),
-            cv2.FONT_HERSHEY_DUPLEX, 0.60, status_color, 2, cv2.LINE_AA
-        )
-
-        # EAR & Threshold Metrics (Top Right)
-        ear_text = f"EAR: {ear:.3f} (Thresh: {self.config.EAR_THRESHOLD:.2f})" if self.current_state != "NO_FACE" else "EAR: N/A"
-        cv2.putText(
-            frame, ear_text, (width - 290, 25),
-            cv2.FONT_HERSHEY_DUPLEX, 0.52, self.config.COLOR_TEXT, 1, cv2.LINE_AA
-        )
-
-        # FPS & Alarm Events Counter
-        fps_text = f"FPS: {self.fps:.1f} | Events: {self.drowsy_events_count}"
-        cv2.putText(
-            frame, fps_text, (width - 290, 55),
-            cv2.FONT_HERSHEY_DUPLEX, 0.52, self.config.COLOR_TEXT_DIM, 1, cv2.LINE_AA
-        )
-
-        # Closure Progress Bar (Bottom HUD)
-        progress_ratio = min(1.0, closure_duration / self.config.CONSECUTIVE_TIME_WINDOW) if self.config.CONSECUTIVE_TIME_WINDOW > 0 else 0.0
-        bar_x1, bar_y1 = 15, height - 32
-        bar_width = width - 230
-        bar_x2, bar_y2 = bar_x1 + bar_width, height - 18
-
-        # Bar background
-        cv2.rectangle(frame, (bar_x1, bar_y1), (bar_x2, bar_y2), self.config.COLOR_BAR_BG, -1)
-
-        # Filled progress
-        fill_x2 = bar_x1 + int(bar_width * progress_ratio)
-        bar_fill_color = self.config.COLOR_ALERT if progress_ratio >= 1.0 else (self.config.COLOR_WARNING if progress_ratio > 0.4 else self.config.COLOR_SAFE)
-        if fill_x2 > bar_x1:
-            cv2.rectangle(frame, (bar_x1, bar_y1), (fill_x2, bar_y2), bar_fill_color, -1)
-
-        # Closure duration text
-        duration_str = f"Closure: {closure_duration:.1f}s / {self.config.CONSECUTIVE_TIME_WINDOW:.1f}s"
-        cv2.putText(
-            frame, duration_str, (bar_x2 + 10, height - 20),
-            cv2.FONT_HERSHEY_DUPLEX, 0.45, self.config.COLOR_TEXT, 1, cv2.LINE_AA
-        )
-
-        # Full-Screen Flashing Alert Banner when DROWSY
-        if self.current_state == "DROWSY":
-            # Pulsing effect based on current time
-            pulse = int((time.time() * 5) % 2)
-            if pulse == 0:
-                banner_top = int(height * 0.40)
-                banner_bottom = int(height * 0.60)
-                # Draw red banner background
-                banner_overlay = frame.copy()
-                cv2.rectangle(banner_overlay, (0, banner_top), (width, banner_bottom), (0, 0, 200), -1)
-                frame = cv2.addWeighted(banner_overlay, 0.85, frame, 0.15, 0)
-
-                # Warning text
-                warn_msg = "!!! DROWSINESS DETECTED - WAKE UP !!!"
-                text_size = cv2.getTextSize(warn_msg, cv2.FONT_HERSHEY_DUPLEX, 0.75, 2)[0]
-                text_x = (width - text_size[0]) // 2
-                text_y = banner_top + (banner_bottom - banner_top + text_size[1]) // 2
-                cv2.putText(
-                    frame, warn_msg, (text_x, text_y),
-                    cv2.FONT_HERSHEY_DUPLEX, 0.75, (255, 255, 255), 2, cv2.LINE_AA
-                )
-
-        return frame
+        return dashboard
 
     def run(self) -> None:
         """Main camera acquisition and visualization loop."""
@@ -296,7 +272,7 @@ class DrowsinessDetectorApp:
             ) as camera:
                 window_name = "Driver Drowsiness Detection - Real-Time Monitor"
                 cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-                cv2.resizeWindow(window_name, self.config.FRAME_WIDTH, self.config.FRAME_HEIGHT)
+                cv2.resizeWindow(window_name, self.config.DASHBOARD_WIDTH, self.config.DASHBOARD_HEIGHT)
 
                 while True:
                     ret, frame = camera.read()
@@ -308,18 +284,18 @@ class DrowsinessDetectorApp:
                     # Mirror frame horizontally for natural webcam driver view
                     frame = cv2.flip(frame, 1)
 
-                    # Process frame
-                    annotated_frame = self.process_frame(frame)
+                    # Process frame and composite dashboard
+                    dashboard = self.process_frame(frame)
 
-                    # Display frame
-                    cv2.imshow(window_name, annotated_frame)
+                    # Display composite dashboard
+                    cv2.imshow(window_name, dashboard)
 
                     # Handle user keyboard shortcuts
                     key = cv2.waitKey(1) & 0xFF
                     if key in (ord("q"), 27):  # 'q' or ESC
                         print("[App] Quit signal received from user.")
                         break
-                    elif key == ord("m"):  # Toggle full face mesh
+                    elif key == ord("m"):  # Toggle face mesh
                         self.show_mesh = not self.show_mesh
                         print(f"[App] Mesh visualization toggled: {self.show_mesh}")
 
@@ -339,7 +315,7 @@ class DrowsinessDetectorApp:
 def parse_arguments() -> argparse.Namespace:
     """Parses command-line configuration arguments."""
     parser = argparse.ArgumentParser(
-        description="Real-Time Driver Drowsiness Detection System Using MediaPipe and OpenCV"
+        description="Real-Time Driver Drowsiness Detection System with MediaPipe and OpenCV"
     )
     parser.add_argument(
         "--camera", type=int, default=DEFAULT_CONFIG.CAMERA_INDEX,
@@ -350,8 +326,24 @@ def parse_arguments() -> argparse.Namespace:
         help=f"Eye Aspect Ratio (EAR) closure threshold (default: {DEFAULT_CONFIG.EAR_THRESHOLD})"
     )
     parser.add_argument(
+        "--mar-threshold", type=float, default=DEFAULT_CONFIG.MAR_THRESHOLD,
+        help=f"Mouth Aspect Ratio (MAR) yawn threshold (default: {DEFAULT_CONFIG.MAR_THRESHOLD})"
+    )
+    parser.add_argument(
+        "--head-tilt-threshold", type=float, default=DEFAULT_CONFIG.HEAD_TILT_THRESHOLD,
+        help=f"Head tilt angle threshold in degrees (default: {DEFAULT_CONFIG.HEAD_TILT_THRESHOLD} deg)"
+    )
+    parser.add_argument(
         "--time-window", type=float, default=DEFAULT_CONFIG.CONSECUTIVE_TIME_WINDOW,
         help=f"Continuous eye closure time in seconds before alarm triggers (default: {DEFAULT_CONFIG.CONSECUTIVE_TIME_WINDOW}s)"
+    )
+    parser.add_argument(
+        "--yawn-window", type=float, default=DEFAULT_CONFIG.YAWN_CONSECUTIVE_TIME_WINDOW,
+        help=f"Continuous yawn time in seconds before alarm triggers (default: {DEFAULT_CONFIG.YAWN_CONSECUTIVE_TIME_WINDOW}s)"
+    )
+    parser.add_argument(
+        "--tilt-window", type=float, default=DEFAULT_CONFIG.HEAD_TILT_CONSECUTIVE_TIME_WINDOW,
+        help=f"Continuous tilt time in seconds before alarm triggers (default: {DEFAULT_CONFIG.HEAD_TILT_CONSECUTIVE_TIME_WINDOW}s)"
     )
     parser.add_argument(
         "--cooldown", type=float, default=DEFAULT_CONFIG.ALARM_COOLDOWN_SECONDS,
@@ -366,8 +358,8 @@ def parse_arguments() -> argparse.Namespace:
         help=f"Camera frame height (default: {DEFAULT_CONFIG.FRAME_HEIGHT})"
     )
     parser.add_argument(
-        "--show-mesh", action="store_true", default=False,
-        help="Enable full face mesh landmark overlay"
+        "--show-mesh", action="store_true", default=True,
+        help="Enable facial mesh landmark overlay (default: True)"
     )
     parser.add_argument(
         "--log-file", type=str, default=DEFAULT_CONFIG.LOG_FILE,
@@ -382,7 +374,11 @@ def main() -> None:
     config = AppConfig(
         CAMERA_INDEX=args.camera,
         EAR_THRESHOLD=args.ear_threshold,
+        MAR_THRESHOLD=args.mar_threshold,
+        HEAD_TILT_THRESHOLD=args.head_tilt_threshold,
         CONSECUTIVE_TIME_WINDOW=args.time_window,
+        YAWN_CONSECUTIVE_TIME_WINDOW=args.yawn_window,
+        HEAD_TILT_CONSECUTIVE_TIME_WINDOW=args.tilt_window,
         ALARM_COOLDOWN_SECONDS=args.cooldown,
         FRAME_WIDTH=args.width,
         FRAME_HEIGHT=args.height,

@@ -1,18 +1,23 @@
 # Real-Time Driver Drowsiness Detection System
 
-A lightweight, real-time webcam-based drowsiness detection system built with **OpenCV** and **MediaPipe Face Landmarker**. Designed to monitor driver eye closure, calculate Eye Aspect Ratio (EAR), distinguish natural blinks from fatigue, and trigger non-blocking audible and visual alerts before micro-sleep leads to danger.
+A real-time webcam-based multi-modal drowsiness monitoring system built with **OpenCV** and **MediaPipe Face Landmarker**. Designed to monitor driver alertness using **Eye Aspect Ratio (EAR)**, **Mouth Aspect Ratio (MAR) yawn detection**, and **3D Head Pose / Tilt estimation**, evaluating a composite **Drowsiness Risk Score (0/3 to 3/3)** and presenting a unified visual monitoring dashboard.
 
 ---
 
 ## Key Features
 
-- **Real-Time Landmark Tracking**: Extracts 468+ facial landmarks using MediaPipe FaceLandmarker with CPU XNNPACK hardware acceleration.
-- **Accurate EAR Math**: Computes Euclidean Eye Aspect Ratio (Soukupová & Čech formula) with zero-division safeguards.
-- **Blink vs. Fatigue Discrimination**: Configurable time window (default 2.0s) prevents false positives caused by normal blinking.
+- **Multi-Modal Feature Tracking**:
+  - **Eye Closure (EAR)**: Computes Eye Aspect Ratio (Soukupová & Čech formula) with zero-division protection.
+  - **Yawn Detection (MAR)**: Monitors Mouth Aspect Ratio to identify fatigue-induced yawning.
+  - **3D Head Pose & Tilt**: Estimates 3D head rotation angles (Pitch, Yaw, Roll) via OpenCV `solvePnP` and canonical facial models to detect head nodding/tilting.
+- **Composite Drowsiness Scoring (0/3 to 3/3)**: Aggregates eye closure, yawning, and head nodding into an immediate risk assessment metric.
+- **Unified Monitoring Dashboard**:
+  - **Camera Feed View**: Live video with face bounding box (`Face Detected`), cyan facial landmark mesh, and in-feed HUD telemetry card.
+  - **Status & Indicators Panel**: Dynamic status badge (`Status: ALERT / WARNING / DROWSY`), Drowsiness Score (`X/3`), individual status flags with icons, and driver safety banner (`Driver is Alert / Keep Going!` or warning card).
+  - **Working Principle Sidebar**: Flowchart diagram detailing the end-to-end pipeline from Video Input through Alert Dispatch.
+  - **Operational Reference Strip**: 5 operational state cards with real-time active state highlighting.
 - **Non-Blocking Audible Alerts**: Asynchronous sound playback with cooldown enforcement (default 3.0s) and fallback synthesized audio.
-- **Modern HUD Overlay**: Real-time FPS, live EAR metric display, eye contour highlighting, closure progress bar, and flashing warning banner.
-- **Session & Event Logging**: Automatically records timestamped alerts and full session summaries.
-- **Zero-Configuration Setup**: Generates alert audio on-the-fly and downloads model assets automatically.
+- **Session & Event Logging**: Timestamped logging of all alert triggers with contributing metrics (EAR, MAR, Head Tilt, Score).
 
 ---
 
@@ -20,22 +25,25 @@ A lightweight, real-time webcam-based drowsiness detection system built with **O
 
 ```
 drowsiness_detection/
-├── app.py                     # Main application entry point & visualization HUD
+├── app.py                     # Main application entry point & visualization pipeline
 ├── config.py                  # Centralized configuration dataclass & parameters
 ├── camera.py                  # OpenCV VideoCapture wrapper & error handling
 ├── detector.py                # MediaPipe FaceLandmarker wrapper
 ├── landmarks.py               # Landmark indices & coordinate extraction helpers
-├── ear.py                     # EAR and MAR mathematical computation
+├── ear.py                     # EAR, MAR, and Drowsiness Risk calculation
+├── head_pose.py               # 3D Head Pose & Tilt estimation using solvePnP
+├── ui_dashboard.py            # High-resolution monitoring dashboard renderer
 ├── alarm.py                   # Non-blocking audio playback & synthesizers
 ├── requirements.txt           # Python dependencies
-├── assets/                    # Audio assets (auto-generated)
+├── assets/                    # Audio alert assets (alarm.wav)
 ├── docs/
 │   ├── ARCHITECTURE.md        # System design, data-flow & state machine
 │   └── CALIBRATION_GUIDE.md   # EAR threshold calibration instructions
 └── tests/
-    ├── test_ear.py            # Unit tests for EAR/MAR calculations
+    ├── test_ear.py            # Unit tests for EAR/MAR/scoring calculations
+    ├── test_head_pose.py      # Unit tests for 3D head pose and tilt estimation
     ├── test_config.py         # Unit tests for config parameters
-    ├── test_landmarks.py      # Unit tests for coordinate extraction
+    ├── test_landmarks.py      # Unit tests for coordinate extraction & bounding box
     └── test_alarm.py          # Unit tests for audio cooldown & fallback
 ```
 
@@ -61,8 +69,6 @@ python app.py
 
 ## Command-Line Options
 
-You can customize parameters directly from the command line:
-
 ```powershell
 python app.py [OPTIONS]
 ```
@@ -71,20 +77,24 @@ python app.py [OPTIONS]
 |---|---|---|---|
 | `--camera` | `int` | `0` | Webcam index (0 for default built-in camera) |
 | `--ear-threshold` | `float` | `0.21` | EAR threshold below which eye is marked closed |
+| `--mar-threshold` | `float` | `0.65` | MAR threshold above which mouth is marked yawning |
+| `--head-tilt-threshold` | `float` | `15.0` | Head tilt angle in degrees before marked as tilted |
 | `--time-window` | `float` | `2.0` | Continuous closed seconds before alarm triggers |
+| `--yawn-window` | `float` | `1.5` | Continuous yawn seconds before alarm triggers |
+| `--tilt-window` | `float` | `1.5` | Continuous tilt seconds before alarm triggers |
 | `--cooldown` | `float` | `3.0` | Cooldown in seconds between audio alert sounds |
 | `--width` | `int` | `640` | Video frame capture width |
 | `--height` | `int` | `480` | Video frame capture height |
-| `--show-mesh` | `flag` | `False` | Render full 468-point facial mesh points |
+| `--show-mesh` | `flag` | `True` | Render facial landmark mesh points |
 | `--log-file` | `str` | `drowsiness_session.log` | Destination file for session telemetry logs |
 
 ### Example CLI Usages:
 ```powershell
-# Calibrate for a sensitive 1.5s warning window:
-python app.py --ear-threshold 0.23 --time-window 1.5
+# Calibrate for a sensitive setup:
+python app.py --ear-threshold 0.23 --mar-threshold 0.60 --head-tilt-threshold 12.0
 
-# Use an external USB webcam (index 1) with full face mesh:
-python app.py --camera 1 --show-mesh
+# Use an external webcam (index 1):
+python app.py --camera 1
 ```
 
 ---
@@ -94,13 +104,13 @@ python app.py --camera 1 --show-mesh
 | Key | Action |
 |---|---|
 | `q` or `ESC` | Exit application cleanly and print session summary |
-| `m` | Toggle full face mesh points on/off |
+| `m` | Toggle facial mesh landmark points on/off |
 
 ---
 
 ## Running Unit Tests
 
-Run the full automated test suite (no physical webcam required):
+Run the full automated test suite:
 ```powershell
 python -m pytest tests/ -v
 ```
